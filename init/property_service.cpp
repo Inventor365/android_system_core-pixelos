@@ -1156,6 +1156,12 @@ static void property_initialize_ro_vendor_api_level() {
 }
 
 static void OverrideProperty(const std::string& name, const std::string& value) {
+    // Avoid rewriting an already-present property with the same value, which would
+    // needlessly increment prop_info->serial (making the prop look post-init modified).
+    if (__system_property_find(name.c_str()) != nullptr &&
+        android::base::GetProperty(name, "") == value) {
+        return;
+    }
     std::string error;
     uint32_t res = PropertySetNoSocket(name, value, &error);
     if (res != PROP_SUCCESS) {
@@ -1164,62 +1170,114 @@ static void OverrideProperty(const std::string& name, const std::string& value) 
     }
 }
 
-static void SetSafetyNetProps() {
-    static const std::pair<const char*, const char*> props[] = {
-        {"ro.boot.flash.locked", "1"},
-        {"ro.boot.vbmeta.device_state", "locked"},
-        {"ro.boot.vbmeta.hash_alg", "sha256"},
-        {"ro.boot.vbmeta.avb_version", "1.0"},
-        {"ro.boot.vbmeta.invalidate_on_error", "yes"},
-        {"ro.boot.verifiedbootstate", "green"},
-        {"ro.boot.veritymode", "enforcing"},
-        {"ro.boot.warranty_bit", "0"},
-        {"ro.warranty_bit", "0"},
-        {"ro.debuggable", "0"},
-        {"ro.force.debuggable", "0"},
-        {"ro.adb.secure", "1"},
-        {"ro.secure", "1"},
-        {"ro.bootimage.build.type", "user"},
-        {"ro.build.type", "user"},
-        {"ro.build.keys", "release-keys"},
-        {"ro.build.tags", "release-keys"},
-        {"ro.system.build.tags", "release-keys"},
-        {"ro.product.build.type", "user"},
-        {"ro.system_dlkm.build.type", "user"},
-        {"ro.odm.build.type", "user"},
-        {"ro.system.build.type", "user"},
-        {"ro.system_ext.build.type", "user"},
-        {"ro.vendor.build.type", "user"},
-        {"ro.vendor_dlkm.build.type", "user"},
-        {"ro.vendor.boot.warranty_bit", "0"},
-        {"ro.vendor.warranty_bit", "0"},
-        {"vendor.boot.vbmeta.device_state", "locked"},
-        {"vendor.boot.verifiedbootstate", "green"},
-        {"oplusboot.verifiedbootstate", "green"},
-        {"ro.oem_unlock_supported", "0"},
-        {"ro.crypto.state", "encrypted"},
-        {"ro.is_ever_orange", "0"},
-        {"ro.secureboot.devicelock", "1"},
-        {"ro.secureboot.lockstate", "locked"},
+static const std::pair<const char*, const char*> kSafetyNetProps[] = {
+    {"ro.boot.flash.locked", "1"},
+    {"ro.boot.vbmeta.device_state", "locked"},
+    {"ro.boot.vbmeta.hash_alg", "sha256"},
+    {"ro.boot.vbmeta.avb_version", "1.0"},
+    {"ro.boot.vbmeta.invalidate_on_error", "yes"},
+    {"ro.boot.verifiedbootstate", "green"},
+    {"ro.boot.veritymode", "enforcing"},
+    {"ro.boot.warranty_bit", "0"},
+    {"ro.warranty_bit", "0"},
+    {"ro.debuggable", "0"},
+    {"ro.force.debuggable", "0"},
+    {"ro.adb.secure", "1"},
+    {"ro.secure", "1"},
+    {"ro.bootimage.build.type", "user"},
+    {"ro.build.type", "user"},
+    {"ro.build.keys", "release-keys"},
+    {"ro.build.tags", "release-keys"},
+    {"ro.system.build.tags", "release-keys"},
+    {"ro.product.build.type", "user"},
+    {"ro.system_dlkm.build.type", "user"},
+    {"ro.odm.build.type", "user"},
+    {"ro.system.build.type", "user"},
+    {"ro.system_ext.build.type", "user"},
+    {"ro.vendor.build.type", "user"},
+    {"ro.vendor_dlkm.build.type", "user"},
+    {"ro.vendor.boot.warranty_bit", "0"},
+    {"ro.vendor.warranty_bit", "0"},
+    {"vendor.boot.vbmeta.device_state", "locked"},
+    {"vendor.boot.verifiedbootstate", "green"},
+    {"oplusboot.verifiedbootstate", "green"},
+    {"ro.oem_unlock_supported", "0"},
+    {"ro.crypto.state", "encrypted"},
+    {"ro.is_ever_orange", "0"},
+    {"ro.secureboot.devicelock", "1"},
+    {"ro.secureboot.lockstate", "locked"},
 #ifdef SPOOF_FIRST_API_LEVEL_32
-        {"ro.product.first_api_level", "32"},
+    {"ro.product.first_api_level", "32"},
 #endif
-    };
+};
 
-    for (const auto& [name, value] : props) {
+static std::string SanitizeBootSafetyNetProp(const std::string& name, const std::string& value) {
+    if (SPOOF_SAFETYNET && !IsRecoveryMode()) {
+        for (const auto& [prop_name, spoof_value] : kSafetyNetProps) {
+            if (name == prop_name) {
+                return spoof_value;
+            }
+        }
+    }
+    return value;
+}
+
+static void ApplySafetyNetPropsToMap(std::map<std::string, std::string>* properties) {
+    for (const auto& [name, value] : kSafetyNetProps) {
+        if (__system_property_find(name) == nullptr) {
+            (*properties)[name] = value;
+        }
+    }
+}
+
+static void ApplyReleaseBuildPropsToMap(std::map<std::string, std::string>* properties) {
+    auto flavor_it = properties->find("ro.build.flavor");
+    if (flavor_it != properties->end() && !flavor_it->second.empty()) {
+        std::string& flavor = flavor_it->second;
+        for (const char* prefix : {"lineage_", "pixelos_"}) {
+            if (StartsWith(flavor, prefix)) {
+                flavor.erase(0, strlen(prefix));
+                break;
+            }
+        }
+        size_t pos = flavor.find("userdebug");
+        if (pos != std::string::npos) {
+            flavor.replace(pos, std::string("userdebug").length(), "user");
+        }
+    }
+
+    auto display_it = properties->find("ro.build.display.id");
+    if (display_it != properties->end() && !display_it->second.empty()) {
+        std::istringstream display_id(display_it->second);
+        std::string token;
+        while (display_id >> token) {
+            if (token.find('.') != std::string::npos &&
+                std::any_of(token.begin(), token.end(), ::isdigit)) {
+                display_it->second = token;
+                break;
+            }
+        }
+    }
+}
+
+static void SetSafetyNetProps() {
+    for (const auto& [name, value] : kSafetyNetProps) {
         OverrideProperty(name, value);
     }
 }
 
 static void LoadDebugProperties() {
     const bool debug_enabled = android::base::GetBoolProperty("persist.sys.debug_enabled", false);
-    if (debug_enabled) {
-        LOG(INFO) << "persist.sys.debug_enabled is set, enabling adb root";
+    if (!debug_enabled) {
+        // Leave service.adb.root unset on non-debug user builds (matches stock AOSP)
+        // and avoid redundant writes to ro.debuggable / ro.force.debuggable.
+        return;
     }
 
-    OverrideProperty("service.adb.root", debug_enabled ? "1" : "0");
-    OverrideProperty("ro.debuggable", debug_enabled ? "1" : "0");
-    OverrideProperty("ro.force.debuggable", debug_enabled ? "1" : "0");
+    LOG(INFO) << "persist.sys.debug_enabled is set, enabling adb root";
+    OverrideProperty("service.adb.root", "1");
+    OverrideProperty("ro.debuggable", "1");
+    OverrideProperty("ro.force.debuggable", "1");
 }
 
 static void LoadReleaseBuildProperties() {
@@ -1335,6 +1393,10 @@ void PropertyLoadBootDefaults() {
     }
 
     initialize_microdroid_properties(&properties);
+    if (SPOOF_SAFETYNET && !IsRecoveryMode()) {
+        ApplySafetyNetPropsToMap(&properties);
+    }
+    ApplyReleaseBuildPropsToMap(&properties);
     for (const auto& [name, value] : properties) {
         std::string error;
         if (PropertySetNoSocket(name, value, &error) != PROP_SUCCESS) {
@@ -1500,7 +1562,8 @@ static void ProcessKernelDt() {
         android::base::ReadFileToString(file_name, &dt_file);
         std::replace(dt_file.begin(), dt_file.end(), ',', '.');
 
-        InitPropertySet("ro.boot."s + dp->d_name, dt_file);
+        const std::string prop_name = "ro.boot."s + dp->d_name;
+        InitPropertySet(prop_name, SanitizeBootSafetyNetProp(prop_name, dt_file));
     }
 }
 
@@ -1509,7 +1572,8 @@ constexpr auto ANDROIDBOOT_PREFIX = "androidboot."sv;
 static void ProcessKernelCmdline() {
     android::fs_mgr::ImportKernelCmdline([&](const std::string& key, const std::string& value) {
         if (StartsWith(key, ANDROIDBOOT_PREFIX)) {
-            InitPropertySet("ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size()), value);
+            const std::string prop_name = "ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size());
+            InitPropertySet(prop_name, SanitizeBootSafetyNetProp(prop_name, value));
         }
     });
 }
@@ -1518,7 +1582,8 @@ static void ProcessKernelCmdline() {
 static void ProcessBootconfig() {
     android::fs_mgr::ImportBootconfig([&](const std::string& key, const std::string& value) {
         if (StartsWith(key, ANDROIDBOOT_PREFIX)) {
-            InitPropertySet("ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size()), value);
+            const std::string prop_name = "ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size());
+            InitPropertySet(prop_name, SanitizeBootSafetyNetProp(prop_name, value));
         }
     });
 }
